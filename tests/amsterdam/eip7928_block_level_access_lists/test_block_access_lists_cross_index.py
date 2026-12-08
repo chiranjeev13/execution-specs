@@ -25,6 +25,7 @@ from execution_testing import (
     BlockAccessListExpectation,
     BlockchainTestFiller,
     Bytecode,
+    Conditional,
     ConsolidationRequest,
     Fork,
     Initcode,
@@ -760,6 +761,97 @@ def test_bal_same_index_call_keeps_one_nonce_and_code_change(
                 balance=0, storage={code_size_slot: len(deploy_code)}
             ),
             created: Account(nonce=1, code=deploy_code, balance=endowment),
+        },
+    )
+
+
+@pytest.mark.pre_alloc_mutable()
+def test_bal_same_index_calls_clear_transient_storage(
+    pre: Alloc,
+    blockchain_test: BlockchainTestFiller,
+    fork: Fork,
+) -> None:
+    """
+    Ensure transient storage does not carry over from one system call to
+    the next at the same block access index, while persistent storage
+    does.
+
+    The withdrawal predeploy's call sets a transient slot in a contract
+    and the consolidation predeploy's call, which runs after it, reads it
+    back in the same contract.
+    """
+    post_execution = _system_contracts_called(
+        fork, SystemCallPhase.AFTER_TRANSACTIONS
+    )
+    assert {
+        WITHDRAWAL_REQUEST_ADDRESS,
+        CONSOLIDATION_REQUEST_ADDRESS,
+    }.issubset(post_execution), (
+        "the request predeploys are no longer called after transactions"
+    )
+
+    transient_key = 1
+    first_call_slot = 1
+    order_slot = 2
+    transient_slot = 3
+    sentinel = 0xDEAD  # non-zero so the expected 0 proves a write
+    # The withdrawal call sets the transient slot and records that it took
+    # effect. The consolidation call copies that record, which proves it
+    # runs second and sees the first call's persistent writes, then reads
+    # the transient slot into a slot pre-set to a sentinel.
+    contract = pre.deploy_contract(
+        Conditional(
+            condition=Op.EQ(Op.CALLER, WITHDRAWAL_REQUEST_ADDRESS),
+            if_true=Op.TSTORE(transient_key, 1)
+            + Op.SSTORE(first_call_slot, Op.TLOAD(transient_key)),
+            if_false=Op.SSTORE(order_slot, Op.SLOAD(first_call_slot))
+            + Op.SSTORE(transient_slot, Op.TLOAD(transient_key)),
+        ),
+        storage={transient_slot: sentinel},
+    )
+    for predeploy in (
+        WITHDRAWAL_REQUEST_ADDRESS,
+        CONSOLIDATION_REQUEST_ADDRESS,
+    ):
+        pre.update_account(predeploy, code=Op.POP(Op.CALL(address=contract)))
+
+    blockchain_test(
+        pre=pre,
+        blocks=[
+            Block(
+                txs=[],
+                expected_block_access_list=BlockAccessListExpectation(
+                    account_expectations={
+                        contract: BalAccountExpectation(
+                            storage_changes=[
+                                BalStorageSlot(
+                                    slot=slot,
+                                    slot_changes=[
+                                        BalStorageChange(
+                                            block_access_index=1,
+                                            post_value=value,
+                                        )
+                                    ],
+                                )
+                                for slot, value in (
+                                    (first_call_slot, 1),
+                                    (order_slot, 1),
+                                    (transient_slot, 0),
+                                )
+                            ],
+                        ),
+                    }
+                ),
+            )
+        ],
+        post={
+            contract: Account(
+                storage={
+                    first_call_slot: 1,
+                    order_slot: 1,
+                    transient_slot: 0,
+                }
+            ),
         },
     )
 
